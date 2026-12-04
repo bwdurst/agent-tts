@@ -58,7 +58,8 @@ class KeyCaptureEdit(QLineEdit):
     def __init__(self, binding=None, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
-        self.setPlaceholderText("Click, then press a combination")
+        self.setPlaceholderText("Click, then press a key or mouse button")
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.message = ""
         self.binding = None
         self.set_binding(binding)
@@ -101,6 +102,26 @@ class KeyCaptureEdit(QLineEdit):
         self.capture(event.modifiers(), event.nativeVirtualKey())
         event.accept()
 
+    def mousePressEvent(self, event):
+        # An ordinary left click selects the field; it must never overwrite it.
+        if event.button() == Qt.MouseButton.LeftButton and not event.modifiers():
+            super().mousePressEvent(event)
+            return
+        buttons = {Qt.MouseButton.LeftButton: 1, Qt.MouseButton.RightButton: 2,
+                   Qt.MouseButton.MiddleButton: 4, Qt.MouseButton.BackButton: 5,
+                   Qt.MouseButton.ForwardButton: 6}
+        key = buttons.get(event.button())
+        if key is not None:
+            self.setFocus()
+            self.capture(event.modifiers(), key)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        self.mousePressEvent(event)
+
 
 class HotkeysDialog(QDialog):
     def __init__(self, bindings, parent=None):
@@ -109,9 +130,11 @@ class HotkeysDialog(QDialog):
         self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
         intro = QLabel("Global hotkeys work in any application while Agent TTS is open. Click a field and press "
-                       "the combination you want; Backspace or Delete clears it. Your current hotkeys are paused while "
-                       "this window is open. A combination another program already uses is reported in the "
-                       "status line after you save.")
+                       "a key combination or mouse button; Backspace or Delete clears it. Middle and side buttons "
+                       "(Mouse4/Back and Mouse5/Forward) work alone or with modifiers. Left/right clicks need a modifier. "
+                       "Your current hotkeys are paused while "
+                       "this window is open. Assigned mouse clicks replace their usual action. Unavailable keyboard "
+                       "combinations are reported in the status line after you save.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
         form = QFormLayout()

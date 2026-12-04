@@ -12,6 +12,26 @@ _user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wi
 MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x0008, 0x4000
 VK_F7, VK_F8, VK_F9, VK_F10 = 0x76, 0x77, 0x78, 0x79
 VK_BACKSPACE, VK_DELETE = 0x08, 0x2E
+MOUSE_KEYS = {"MouseLeft": 0x01, "MouseRight": 0x02, "MouseMiddle": 0x04,
+              "Mouse4": 0x05, "Mouse5": 0x06}
+_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _MouseData(ctypes.Structure):
+    _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+_user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+_user32.SetWindowsHookExW.restype = wintypes.HANDLE
+_user32.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+_user32.CallNextHookEx.restype = ctypes.c_ssize_t
+_user32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+_kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+_kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 # (name, registration id, label). Only actions with a handler are registered,
 # so a caller that has no start/stop (the CLI and the Tk dashboard) never
 # claims those keys.
@@ -32,7 +52,7 @@ _OEM_KEYS = {",": 0xBC, ".": 0xBE, "/": 0xBF, ";": 0xBA, "=": 0xBB, "-": 0xBD, "
 _NAMED_KEYS = {"Space": 0x20, "Enter": 0x0D, "Backspace": 0x08, "Insert": 0x2D, "Delete": 0x2E,
                "Home": 0x24, "End": 0x23, "PageUp": 0x21, "PageDown": 0x22,
                "Left": 0x25, "Up": 0x26, "Right": 0x27, "Down": 0x28}
-_LABEL_TO_VK = {**_OEM_KEYS, **_NAMED_KEYS,
+_LABEL_TO_VK = {**_OEM_KEYS, **_NAMED_KEYS, **MOUSE_KEYS,
                 **{chr(c): c for c in range(0x30, 0x3A)}, **{chr(c): c for c in range(0x41, 0x5B)},
                 **{f"F{n}": 0x70 + n - 1 for n in range(1, 25)}}
 _VK_TO_LABEL = {vk: label for label, vk in _LABEL_TO_VK.items()}
@@ -63,6 +83,10 @@ def _refusal(mods, vk):
 
     A registered combination is taken from every application, so it must not be
     something people type or use as a standard shortcut."""
+    if vk in MOUSE_KEYS.values():
+        if not mods and vk in (0x01, 0x02):
+            return "Include Ctrl, Alt, Shift or Win with left or right mouse clicks."
+        return None
     if vk == _VK_F12:
         return "F12 is reserved by Windows for debuggers."
     if (mods, vk) in _RESERVED:
@@ -89,17 +113,55 @@ def parse_binding(spec):
     vk = _LABEL_TO_VK.get(key)
     if vk is None:
         raise ValueError(f"Unsupported key {key!r}.")
-    if not mods:
+    if not mods and vk not in MOUSE_KEYS.values():
         raise ValueError("Include Ctrl, Alt, Shift or Win so the key does not steal normal typing.")
     refusal = _refusal(mods, vk)
     if refusal:
         raise ValueError(refusal)
     return mods, vk
 WM_QUIT, WM_HOTKEY = 0x0012, 0x0312
+WM_MOUSE_ACTION = 0x8001
 _thread = None
 _thread_id = None
 _stop_event = threading.Event()
 _lock = threading.Lock()
+
+
+def _mouse_hook(bindings, thread_id):
+    """Keep the hook fast: queue actions, and consume only matching click pairs."""
+    consumed = set()
+
+    def handle(code, message, pointer):
+        if code < 0:
+            return _user32.CallNextHookEx(None, code, message, pointer)
+        # Ignore movement, wheel events, and synthetic input.
+        if message not in (0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20B, 0x20C):
+            return _user32.CallNextHookEx(None, code, message, pointer)
+        data = ctypes.cast(pointer, ctypes.POINTER(_MouseData)).contents
+        if data.flags & 1:
+            return _user32.CallNextHookEx(None, code, message, pointer)
+        key = {0x201: 1, 0x202: 1, 0x204: 2, 0x205: 2, 0x207: 4, 0x208: 4}.get(message)
+        if key is None:
+            key = {1: 5, 2: 6}.get(data.mouseData >> 16)
+        if message in (0x202, 0x205, 0x208, 0x20C):
+            if key in consumed:
+                consumed.remove(key)
+                return 1
+        elif key in consumed:
+            return 1
+        else:
+            mods = 0
+            for bit, keys in ((MOD_CTRL, (0x11,)), (MOD_ALT, (0x12,)),
+                              (MOD_SHIFT, (0x10,)), (MOD_WIN, (0x5B, 0x5C))):
+                if any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in keys):
+                    mods |= bit
+            ident = bindings.get((mods, key))
+            if ident is not None and _user32.PostThreadMessageW(thread_id, WM_MOUSE_ACTION, ident, 0):
+                consumed.add(key)
+                return 1
+        return _user32.CallNextHookEx(None, code, message, pointer)
+
+    return _HOOKPROC(handle)
 
 
 def register(on_skip, on_flush, on_error=None, *, on_start=None, on_stop=None, bindings=None):
@@ -124,13 +186,18 @@ def _run(handlers, on_error, bindings):
     _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
     _thread_id = _kernel32.GetCurrentThreadId()
     registered = []
+    hook = None
     try:
         callbacks = {}
+        mouse_bindings = {}
         for name, ident, label in HOTKEYS:
             if name not in handlers or bindings.get(name) is None:
                 continue
             mods, key = bindings[name]
             callbacks[ident] = handlers[name]
+            if key in MOUSE_KEYS.values():
+                mouse_bindings[(mods, key)] = ident
+                continue
             if _user32.RegisterHotKey(None, ident, mods | MOD_NOREPEAT, key):
                 registered.append(ident)
             else:
@@ -139,14 +206,24 @@ def _run(handlers, on_error, bindings):
                 logging.getLogger(__name__).warning(message)
                 if on_error:
                     on_error(message)
+        if mouse_bindings:
+            hook_callback = _mouse_hook(mouse_bindings, _thread_id)
+            hook = _user32.SetWindowsHookExW(14, hook_callback, _kernel32.GetModuleHandleW(None), 0)
+            if not hook:
+                message = "Mouse hotkeys could not start. Restart Agent TTS or choose keyboard hotkeys."
+                logging.getLogger(__name__).warning(message)
+                if on_error:
+                    on_error(message)
         while not _stop_event.is_set():
             if _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
                 break
-            if msg.message == WM_HOTKEY:
+            if msg.message in (WM_HOTKEY, WM_MOUSE_ACTION):
                 callback = callbacks.get(msg.wParam)
                 if callback:
                     callback()
     finally:
+        if hook:
+            _user32.UnhookWindowsHookEx(hook)
         for ident in registered:
             _user32.UnregisterHotKey(None, ident)
         _thread_id = None

@@ -63,3 +63,25 @@ def test_escape_still_cancels_the_dialog_from_a_capture_field(app):
     QTest.keyClick(field, Qt.Key.Key_Escape)
     assert dialog.result() == QDialog.DialogCode.Rejected
     assert field.binding == hotkeys.DEFAULT_BINDINGS["start"]  # Escape was not captured as a key
+
+
+@pytest.mark.parametrize("button,label,mods", [
+    (Qt.MouseButton.MiddleButton, "MouseMiddle", NO_MODS),
+    (Qt.MouseButton.BackButton, "Mouse4", NO_MODS),
+    (Qt.MouseButton.ForwardButton, "Ctrl+Mouse5", CTRL),
+    (Qt.MouseButton.LeftButton, "Ctrl+MouseLeft", CTRL),
+    (Qt.MouseButton.RightButton, "Shift+MouseRight", SHIFT),
+])
+def test_mouse_event_capture_and_settings(app, settings, button, label, mods):
+    from PySide6.QtTest import QTest
+    field = KeyCaptureEdit(hotkeys.DEFAULT_BINDINGS["start"])
+    field.show()
+    QTest.mouseClick(field, Qt.MouseButton.LeftButton)
+    assert field.binding == hotkeys.DEFAULT_BINDINGS["start"]
+    QTest.mouseClick(field, button, mods)
+    assert field.text() == label
+    save_bindings(settings, {"start": field.binding})
+    assert load_bindings(settings)["start"] == hotkeys.parse_binding(label)
+    QTest.mouseClick(field, Qt.MouseButton.LeftButton)
+    assert field.text() == label
+    field.close()
